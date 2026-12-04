@@ -1,0 +1,12 @@
+[Unit]
+Description=Murmur Firebase relay
+After=network-online.target murmur-api.service
+
+[Service]
+WorkingDirectory=%h/Projects/murmur/backend
+ExecStart=%h/Projects/murmur/backend/.venv/bin/python relay.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

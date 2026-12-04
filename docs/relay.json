@@ -1,0 +1,10 @@
+{
+  "email": "owner@murmur-dm.app",
+  "firebase": {
+    "apiKey": "AIzaSyAlL8tKq-dZdCo4nDLjEjlW_wbYTX0S120",
+    "authDomain": "murmur-dm-caae60.firebaseapp.com",
+    "databaseURL": "https://murmur-dm-caae60-default-rtdb.firebaseio.com",
+    "projectId": "murmur-dm-caae60",
+    "appId": "1:667582366340:web:73fda0e37f4fc8077b38d1"
+  }
+}

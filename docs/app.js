@@ -60,7 +60,103 @@ async function findBackend() {
 
 class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
+const FBV = "12.6.0";
+const R = { cfg: undefined, fb: null, user: null };
+async function relayCfg() {
+  if (R.cfg !== undefined) return R.cfg;
+  try { const r = await fetch("relay.json?t=" + Date.now(), { cache: "no-store" }); R.cfg = r.ok ? await r.json() : null; }
+  catch { R.cfg = null; }
+  return R.cfg;
+}
+async function relayInit() {
+  if (R.fb) return R.fb;
+  const base = `https://www.gstatic.com/firebasejs/${FBV}/`;
+  const [app, auth, db] = await Promise.all([import(base + "firebase-app.js"), import(base + "firebase-auth.js"), import(base + "firebase-database.js")]);
+  const a = app.initializeApp(R.cfg.firebase);
+  const au = auth.getAuth(a);
+  await auth.setPersistence(au, auth.browserLocalPersistence).catch(() => {});
+  const d = db.getDatabase(a, R.cfg.firebase.databaseURL);
+  db.onValue(db.ref(d, ".info/connected"), s => { R.connected = !!s.val(); });
+  R.fb = { auth, db, au, d };
+  await new Promise(res => { const off = auth.onAuthStateChanged(au, u => { R.user = u; off(); res(); }); });
+  return R.fb;
+}
+async function relaySignIn(pass) {
+  const { auth, au } = await relayInit();
+  try {
+    const c = await auth.signInWithEmailAndPassword(au, R.cfg.email, pass);
+    R.user = c.user;
+  } catch (e) {
+    const code = e.code || "";
+    if (/wrong-password|invalid-credential|invalid-login|user-not-found/.test(code)) throw new ApiError(401, "Wrong passcode");
+    if (/too-many-requests/.test(code)) throw new ApiError(429, "Too many tries. Wait a bit.");
+    throw new ApiError(0, "Can't reach Firebase (" + (code || e.message) + ")");
+  }
+}
+async function relayCall(path, opts) {
+  const { db, d } = await relayInit();
+  if (!R.user) {
+    if (S.key) await relaySignIn(S.key);
+    else throw new ApiError(401, "Locked");
+  }
+  const ref = db.push(db.ref(d, "req"));
+  const id = ref.key;
+  const resRef = db.ref(d, "res/" + id);
+  const timeout = opts.timeout || 30000;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const t = setTimeout(() => { if (done) return; done = true; off(); db.remove(ref).catch(() => {}); reject(new ApiError(0, "Your computer didn't answer")); }, timeout);
+    const off = db.onValue(resRef, snap => {
+      const v = snap.val(); if (!v || done) return;
+      done = true; clearTimeout(t); off(); db.remove(resRef).catch(() => {});
+      let body = null; try { body = JSON.parse(v.b); } catch { body = v.b; }
+      resolve({ status: v.s, body });
+    });
+    db.set(ref, { p: path, m: opts.body ? "POST" : (opts.method || "GET"), b: opts.body ? JSON.stringify(opts.body) : null, t: db.serverTimestamp() })
+      .catch(e => { if (done) return; done = true; clearTimeout(t); off(); reject(new ApiError(e.code === "PERMISSION_DENIED" ? 401 : 0, e.message)); });
+  });
+}
+
 async function api(path, opts = {}, retried = false) {
+  if (await relayCfg()) {
+    if (opts.key) await relaySignIn(opts.key);
+    let r;
+    try { r = await relayCall(path, opts); }
+    catch (e) {
+      if (e.status === 401 && !opts.key) { LS.del("key"); S.key = null; route(); }
+      if (!e.status) setOffline(true);
+      throw e;
+    }
+    setOffline(false);
+    if (r.status < 200 || r.status >= 300) {
+      const msg = (r.body && r.body.detail) || "Error " + r.status;
+      if (r.status === 409) route();
+      throw new ApiError(r.status, typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+    return r.body;
+  }
+  return directApi(path, opts, retried);
+}
+
+const imgCache = new Map();
+function relayImg(u) {
+  if (!imgCache.has(u)) {
+    imgCache.set(u, relayCall(u, { timeout: 45000 }).then(r => (r.status === 200 && r.body && r.body.data) || null).catch(() => { imgCache.delete(u); return null; }));
+  }
+  return imgCache.get(u);
+}
+function setSrc(el, u, attr = "src") {
+  if (!u) return;
+  if (u.startsWith("/") && R.cfg) { relayImg(u).then(d => { if (d) el.setAttribute(attr, d); }); return; }
+  el.setAttribute(attr, img(u));
+}
+function imgEl(u, attrs = {}) {
+  const el = h("img", { alt: "", loading: "lazy", referrerpolicy: "no-referrer", ...attrs });
+  setSrc(el, u);
+  return el;
+}
+
+async function directApi(path, opts = {}, retried = false) {
   if (!S.base) await findBackend();
   if (!S.base) throw new ApiError(0, "No backend address yet");
   let r;
@@ -71,12 +167,12 @@ async function api(path, opts = {}, retried = false) {
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
   } catch (e) {
-    if (!retried && await findBackend()) return api(path, opts, true);
+    if (!retried && await findBackend()) return directApi(path, opts, true);
     setOffline(true);
     throw new ApiError(0, "Can't reach your computer");
   }
   if (r.status === 530 || r.status === 502 && !r.headers.get("content-type")?.includes("json")) {
-    if (!retried && await findBackend()) return api(path, opts, true);
+    if (!retried && await findBackend()) return directApi(path, opts, true);
     setOffline(true);
     throw new ApiError(0, "Can't reach your computer");
   }
@@ -111,13 +207,13 @@ function avatar(users, size = "") {
   const list = (users || []).filter(Boolean);
   if (list.length > 1) {
     const el = h("div", { class: "av group " + size });
-    list.slice(0, 2).forEach(u => el.append(h("img", { src: img(u.pic), alt: "", loading: "lazy", referrerpolicy: "no-referrer" })));
+    list.slice(0, 2).forEach(u => el.append(imgEl(u.pic)));
     return el;
   }
   const u = list[0] || {};
   const el = h("div", { class: "av " + size }, initials(u.name || u.username));
   if (u.pic) {
-    const i = h("img", { src: img(u.pic), alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+    const i = imgEl(u.pic, { loading: "eager" });
     i.onload = () => { el.textContent = ""; el.append(i); };
   }
   return el;
@@ -309,7 +405,7 @@ async function openMenu() {
     h("div", { class: "sheet" },
       who ? h("div", { class: "who" }, who) : null,
       h("button", { onclick: () => { closeMenu(); location.reload(); } }, "Reload"),
-      h("button", { onclick: () => { LS.del("key"); S.key = null; closeMenu(); route(); } }, "Lock this device"),
+      h("button", { onclick: async () => { LS.del("key"); S.key = null; closeMenu(); if (R.fb) { await R.fb.auth.signOut(R.fb.au).catch(() => {}); R.user = null; } route(); } }, "Lock this device"),
       h("button", { class: "danger", onclick: async () => {
         if (!confirm("Sign out of Instagram on your computer? You'll have to sign in again.")) return;
         closeMenu();
@@ -345,9 +441,14 @@ function threadScreen(tid) {
     const onlyEmoji = m.text && /^(\p{Extended_Pictographic}|\p{Emoji_Component}|‍|\s){1,8}$/u.test(m.text) && !/^\d+$/.test(m.text.trim());
     if (m.image || m.video) {
       cls += " media";
-      const media = m.video
-        ? h("video", { src: img(m.video), poster: img(m.image), controls: true, playsinline: true, preload: "none" })
-        : h("img", { src: img(m.image), alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+      let media;
+      if (m.video && !R.cfg) {
+        media = h("video", { controls: true, playsinline: true, preload: "none" });
+        setSrc(media, m.video); setSrc(media, m.image, "poster");
+      } else {
+        media = imgEl(m.image || null);
+        if (m.video && !m.label) m.label = "Video";
+      }
       kids.push(m.link ? h("a", { href: m.link, target: "_blank", rel: "noopener noreferrer" }, media) : media);
       const cap = m.label || m.text;
       if (cap) kids.push(h("div", { class: "cap" }, m.label && m.text ? m.label + " · " + m.text : cap));
