@@ -315,12 +315,7 @@ function codeScreen(kind, st) {
     const code = inp.value.trim(); if (!code) return;
     btn.disabled = true; err.textContent = "";
     try {
-      if (kind === "2fa") {
-        if (!S.pendingLogin) { toast("Enter your password again"); return igLoginScreen({}); }
-        await api("/api/ig/login", { body: { ...S.pendingLogin, code } });
-      } else {
-        await api("/api/ig/challenge", { body: { code } });
-      }
+      await api("/api/ig/challenge", { body: { code } });
       waitLogin();
     } catch (e) { err.textContent = e.message; btn.disabled = false; }
   }
@@ -335,19 +330,21 @@ function codeScreen(kind, st) {
 }
 
 function waitingScreen(text) {
-  mount(h("div", { class: "screen" }, h("div", { class: "center" }, brand(), h("p", { class: "sub" }, text), h("div", { class: "spinner" }))));
+  mount(h("div", { class: "screen" }, h("div", { class: "center" }, brand(), h("p", { class: "sub", id: "wait-text" }, text), h("div", { class: "spinner" }))));
 }
 
 async function waitLogin() {
   waitingScreen("Signing in…");
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 400; i++) {
     let st;
     try { st = await api("/api/status"); } catch (e) { await sleep(1500); continue; }
     if (st.login === "ok") { S.pendingLogin = null; location.hash = "#/"; return route(); }
     if (st.login === "need_2fa") return codeScreen("2fa", st);
     if (st.login === "need_challenge_code") return codeScreen("challenge", st);
     if (st.login === "idle") return igLoginScreen(st);
-    await sleep(1000);
+    const wt = document.getElementById("wait-text");
+    if (wt) wt.textContent = st.hint || "Signing in… this can take up to a minute.";
+    await sleep(1500);
   }
   igLoginScreen({ error: "That took too long. Try again." });
 }

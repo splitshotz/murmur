@@ -98,7 +98,7 @@ cl.set_locale("en_US")
 cl.set_country("US")
 cl.set_timezone_offset(-6 * 3600)
 ig_lock = threading.RLock()
-login = {"state": "idle", "error": None, "username": None}
+login = {"state": "idle", "error": None, "username": None, "hint": None}
 challenge_code = {"event": threading.Event(), "code": None}
 
 
@@ -137,28 +137,48 @@ def persist_session():
     os.chmod(SESSION_FILE, 0o600)
 
 
+def wait_for_code(kind):
+    login["state"] = "need_2fa" if kind == "2fa" else "need_challenge_code"
+    login["error"] = None
+    challenge_code["event"].clear()
+    if not challenge_code["event"].wait(600):
+        raise RuntimeError("Timed out waiting for the code")
+    login["state"] = "working"
+    return challenge_code["code"]
+
+
+def set_hint(text):
+    login["hint"] = text
+
+
+def finish_session(sessionid):
+    with ig_lock:
+        cl.login_by_sessionid(sessionid.strip())
+        persist_session()
+        info = cl.account_info()
+        login["username"] = info.username
+        conf["ig_username"] = info.username
+        save_conf(conf)
+
+
 def do_login(username: str, password: str, code: str, sessionid: str):
-    login.update(state="working", error=None)
+    login.update(state="working", error=None, hint=None)
     try:
-        with ig_lock:
-            if sessionid:
-                cl.login_by_sessionid(sessionid.strip())
-            else:
-                cl.login(username.strip(), password, verification_code=code.strip())
-            persist_session()
-            info = cl.account_info()
-            login["username"] = info.username
-            conf["ig_username"] = info.username
-            save_conf(conf)
+        if sessionid:
+            finish_session(sessionid)
+        else:
+            from weblogin import browser_login
+
+            sid = browser_login(username.strip(), password, wait_for_code, set_hint)
+            login["hint"] = None
+            finish_session(sid)
         login["state"] = "ok"
-    except TwoFactorRequired:
-        login.update(state="need_2fa", error=None)
     except BadPassword:
         login.update(state="idle", error="Instagram said the password is wrong.")
-    except ChallengeRequired as e:
-        login.update(state="idle", error=f"Instagram wants a security check it couldn't finish here. Approve the login in the Instagram app, then try again. ({e})")
     except Exception as e:
         login.update(state="idle", error=f"{type(e).__name__}: {e}")
+    finally:
+        login["hint"] = None
 
 
 def ig(fn, *a, **kw):
@@ -373,7 +393,7 @@ def ping():
 
 @app.get("/api/status", dependencies=[Depends(require_key)])
 def status():
-    return {"login": login["state"], "error": login["error"], "username": login["username"]}
+    return {"login": login["state"], "error": login["error"], "username": login["username"], "hint": login.get("hint")}
 
 
 class LoginBody(BaseModel):
@@ -385,6 +405,12 @@ class LoginBody(BaseModel):
 
 @app.post("/api/ig/login", dependencies=[Depends(require_key)])
 def ig_login(b: LoginBody):
+    if login["state"] in ("need_2fa", "need_challenge_code") and b.code:
+        challenge_code["code"] = b.code.strip()
+        login["state"] = "working"
+        challenge_code["event"].set()
+        time.sleep(0.3)
+        return status()
     if login["state"] == "working":
         return status()
     if not b.sessionid and not (b.username and b.password):
@@ -400,8 +426,8 @@ class CodeBody(BaseModel):
 
 @app.post("/api/ig/challenge", dependencies=[Depends(require_key)])
 def ig_challenge(b: CodeBody):
-    if login["state"] != "need_challenge_code":
-        raise HTTPException(400, "No security check waiting")
+    if login["state"] not in ("need_challenge_code", "need_2fa"):
+        raise HTTPException(400, "No code is being asked for right now")
     challenge_code["code"] = b.code.strip()
     login["state"] = "working"
     challenge_code["event"].set()

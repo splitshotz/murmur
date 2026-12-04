@@ -14,6 +14,7 @@ The Instagram session never leaves my PC.
 cd backend
 uv venv -p 3.12 .venv
 uv pip install -p .venv/bin/python -r requirements.txt
+.venv/bin/python -m playwright install chromium
 .venv/bin/python app.py set-passcode 'something long'
 # put your Firebase login in ~/.config/murmur/relay.json (apiKey, db, email, password)
 cp systemd/*.service ~/.config/systemd/user/
