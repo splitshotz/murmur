@@ -16,7 +16,7 @@ def current_url():
         ["journalctl", "--user", "-u", "murmur-tunnel", "-n", "400", "-o", "cat", "--no-pager"],
         capture_output=True, text=True,
     ).stdout
-    found = URL_RE.findall(out)
+    found = [u for u in URL_RE.findall(out) if not u.startswith("https://api.")]
     return found[-1] if found else None
 
 
