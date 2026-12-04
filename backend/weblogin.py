@@ -20,6 +20,15 @@ SEND_CODE = 'button:has-text("Send security code"), [role=button]:has-text("Send
 ERRORS = '#slfErrorAlert, [role="alert"], div:has-text("Sorry, your password was incorrect")'
 
 
+BAD_PHRASES = [
+    ("login information you entered is incorrect", "Instagram says the username or password is wrong."),
+    ("password was incorrect", "Instagram says the password is wrong."),
+    ("please wait a few minutes before you try again", "Instagram wants you to wait a few minutes before trying again."),
+    ("we couldn't connect to instagram", "Instagram couldn't be reached from the PC. Try again in a minute."),
+    ("the code you entered", "That code didn't work. Try a new one."),
+]
+
+
 class WebLoginError(Exception):
     pass
 
@@ -84,9 +93,13 @@ def browser_login(username, password, ask_code, hint=lambda s: None, timeout=300
                         raise WebLoginError(text[:300])
                 body = ""
                 try:
-                    body = page.inner_text("body")[:2000].lower()
+                    body = page.inner_text("body")[:3000].lower()
                 except Exception:
                     pass
+                for phrase, msg in BAD_PHRASES:
+                    if phrase in body:
+                        _shot(page, "login-error.png")
+                        raise WebLoginError(msg)
                 if "check your notifications" in body or "approve" in body and "login" in body:
                     hint("Instagram wants you to approve this login. Open the Instagram app on your phone and tap that it was you.")
                 page.wait_for_timeout(1500)
