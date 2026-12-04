@@ -1,0 +1,12 @@
+[Unit]
+Description=Murmur DM backend
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/murmur/backend
+ExecStart=%h/Projects/murmur/backend/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8765 --proxy-headers
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

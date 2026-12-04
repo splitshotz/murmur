@@ -1,0 +1,5 @@
+instagrapi
+fastapi
+uvicorn[standard]
+httpx
+pillow

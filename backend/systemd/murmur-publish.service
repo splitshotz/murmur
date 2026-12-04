@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the Murmur site pointed at the current tunnel
+After=murmur-tunnel.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/Projects/murmur/backend/publish_url.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

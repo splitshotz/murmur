@@ -1,0 +1,11 @@
+[Unit]
+Description=Murmur Cloudflare tunnel
+After=network-online.target murmur-api.service
+
+[Service]
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
