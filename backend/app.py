@@ -1,12 +1,16 @@
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import secrets
+import subprocess
 import threading
 import time
 from datetime import timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -252,10 +256,12 @@ def best_image(media):
     return None
 
 
+REEL_RE = re.compile(r"instagram\.com/(?:reels?|p|tv)/([A-Za-z0-9_-]+)")
+
 LABELS = {
     "like": "❤️",
     "media_share": "Shared a post",
-    "clip": "Shared a reel",
+    "clip": "Reel",
     "felix_share": "Shared a video",
     "story_share": "Shared a story",
     "reel_share": "Replied to a story",
@@ -264,7 +270,7 @@ LABELS = {
     "xma_share": "Shared something",
     "generic_xma": "Shared something",
     "xma_media_share": "Shared a post",
-    "xma_clip": "Shared a reel",
+    "xma_clip": "Reel",
     "xma_story_share": "Shared a story",
     "raven_media": "Photo or video",
     "action_log": "Activity",
@@ -318,10 +324,13 @@ def msg_out(m):
                 x = x[0]
             if x:
                 out["image"] = sign_img(pick(x, "preview_url", "header_icon_url"))
-                out["link"] = pick(x, "target_url", "video_url")
-                title = pick(x, "title_text", "header_title_text")
+                out["link"] = str(pick(x, "target_url", "video_url") or "") or None
+                owner = pick(x, "header_title_text")
+                if owner:
+                    out["from"] = "@" + str(owner).lstrip("@")
+                title = pick(x, "title", "title_text")
                 if title and not out["text"]:
-                    out["text"] = title
+                    out["text"] = str(title)[:200]
         elif t == "reel_share" and m.reel_share:
             rs = m.reel_share
             if not out["text"]:
@@ -333,12 +342,34 @@ def msg_out(m):
         out["label"] = LABELS.get(t, t.replace("_", " ").capitalize())
     elif t != "text" and t in LABELS and not out["text"]:
         out["label"] = LABELS[t]
-    r = m.reactions or {}
-    emojis = r.get("emojis") if isinstance(r, dict) else None
-    if emojis:
-        out["reactions"] = [e.get("emoji") for e in emojis if e.get("emoji")]
-    elif isinstance(r, dict) and r.get("likes_count"):
-        out["reactions"] = ["❤️"] * int(r["likes_count"])
+    out["cc"] = m.client_context or None
+    me = str(cl.user_id)
+    reacts = []
+    r = m.reactions
+    if r is not None:
+        rd = r if isinstance(r, dict) else r.model_dump()
+        for e in rd.get("emojis") or []:
+            if e.get("emoji"):
+                reacts.append({"e": e["emoji"], "mine": str(e.get("sender_id")) == me})
+        if not reacts:
+            for lk in rd.get("likes") or []:
+                reacts.append({"e": "❤️", "mine": str((lk or {}).get("sender_id")) == me})
+    out["reactions"] = reacts
+    if m.reply:
+        rp = m.reply
+        try:
+            rtxt = rp.text or LABELS.get(rp.item_type or "", "") or ("Photo" if rp.media else "Message")
+        except Exception:
+            rtxt = "Message"
+        out["reply"] = {
+            "id": str(rp.id) if rp.id else None,
+            "mine": bool(rp.is_sent_by_viewer) or str(rp.user_id) == me,
+            "text": (rtxt or "")[:140],
+        }
+    link = out.get("link") or ""
+    rm = REEL_RE.search(link)
+    if rm and (t in ("clip", "xma_clip", "felix_share") or "/reel/" in link or "/reels/" in link):
+        out["reel"] = rm.group(1)
     return out
 
 
@@ -384,6 +415,7 @@ app.add_middleware(
 @app.on_event("startup")
 def startup():
     threading.Thread(target=restore_session, daemon=True).start()
+    threading.Thread(target=clean_videos, daemon=True).start()
 
 
 @app.get("/api/ping")
@@ -480,6 +512,7 @@ def thread(tid: str, amount: int = 30):
 class SendBody(BaseModel):
     text: str
     reply_to: Optional[str] = None
+    reply_cc: Optional[str] = None
 
 
 @app.post("/api/threads/{tid}/send", dependencies=[Depends(require_key)])
@@ -487,8 +520,23 @@ def send(tid: str, b: SendBody):
     text = b.text.strip()
     if not text:
         raise HTTPException(400, "Empty message")
-    m = ig(cl.direct_send, text, thread_ids=[int(tid)])
+    reply = SimpleNamespace(id=b.reply_to, client_context=b.reply_cc or "") if b.reply_to else None
+    m = ig(cl.direct_send, text, thread_ids=[int(tid)], reply_to_message=reply)
     return msg_out(m)
+
+
+class ReactBody(BaseModel):
+    item_id: str
+    emoji: str = "❤️"
+    cc: Optional[str] = None
+    remove: bool = False
+
+
+@app.post("/api/threads/{tid}/react", dependencies=[Depends(require_key)])
+def react(tid: str, b: ReactBody):
+    fn = cl.direct_delete_reaction if b.remove else cl.direct_send_reaction
+    ok = ig(fn, int(tid), int(b.item_id), b.emoji, client_context=b.cc or None)
+    return {"ok": bool(ok)}
 
 
 @app.post("/api/threads/{tid}/seen", dependencies=[Depends(require_key)])
@@ -545,6 +593,102 @@ def img(u: str, s: str):
         media_type=r.headers.get("content-type", "application/octet-stream"),
         headers={"cache-control": "private, max-age=86400"},
     )
+
+
+VID_DIR = Path.home() / ".cache" / "murmur" / "video"
+VID_DIR.mkdir(parents=True, exist_ok=True)
+CHUNK = 700_000
+vid_locks: dict[str, threading.Lock] = {}
+vid_locks_guard = threading.Lock()
+
+
+def clean_videos():
+    cutoff = time.time() - 2 * 86400
+    for f in VID_DIR.glob("*"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except Exception:
+            pass
+
+
+def video_url_for_code(code: str) -> str:
+    pk = ig(cl.media_pk_from_code, code)
+    info = ig(cl.media_info, pk)
+    if info.video_url:
+        return str(info.video_url)
+    for r in info.resources or []:
+        if r.video_url:
+            return str(r.video_url)
+    raise HTTPException(404, "That post doesn't have a video")
+
+
+class VideoBody(BaseModel):
+    code: Optional[str] = None
+    src: Optional[str] = None
+
+
+@app.post("/api/video/prepare", dependencies=[Depends(require_key)])
+def video_prepare(b: VideoBody):
+    if b.code:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{5,64}", b.code):
+            raise HTTPException(400, "Bad code")
+        key = "code:" + b.code
+    elif b.src:
+        from urllib.parse import parse_qs
+
+        q = parse_qs(urlparse(b.src).query)
+        u, sig = (q.get("u") or [""])[0], (q.get("s") or [""])[0]
+        good = hmac.new(SECRET, u.encode(), hashlib.sha256).hexdigest()[:32]
+        if not u or not hmac.compare_digest(good, sig):
+            raise HTTPException(403)
+        key = "src:" + u
+    else:
+        raise HTTPException(400, "Nothing to play")
+    vid = hashlib.sha1(key.encode()).hexdigest()[:24]
+    out = VID_DIR / f"{vid}.mp4"
+    with vid_locks_guard:
+        lock = vid_locks.setdefault(vid, threading.Lock())
+    with lock:
+        if not out.exists():
+            url = video_url_for_code(b.code) if b.code else key[4:]
+            raw = VID_DIR / f"{vid}.src"
+            with img_client.stream("GET", url) as r:
+                if r.status_code != 200:
+                    raise HTTPException(502, f"Couldn't download the video ({r.status_code})")
+                with open(raw, "wb") as f:
+                    for chunk in r.iter_bytes():
+                        f.write(chunk)
+            tmp = VID_DIR / f"{vid}.tmp.mp4"
+            p = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw),
+                 "-vf", "scale='min(540,iw)':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                 "-maxrate", "1100k", "-bufsize", "2200k", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", str(tmp)],
+                capture_output=True, text=True, timeout=240,
+            )
+            raw.unlink(missing_ok=True)
+            if p.returncode != 0:
+                tmp.unlink(missing_ok=True)
+                raise HTTPException(500, "Couldn't convert the video: " + p.stderr[-300:])
+            tmp.rename(out)
+    size = out.stat().st_size
+    return {"id": vid, "size": size, "chunks": max(1, math.ceil(size / CHUNK)), "mime": "video/mp4"}
+
+
+@app.get("/api/video/{vid}/{n}", dependencies=[Depends(require_key)])
+def video_chunk(vid: str, n: int):
+    if not re.fullmatch(r"[0-9a-f]{24}", vid):
+        raise HTTPException(400)
+    f = VID_DIR / f"{vid}.mp4"
+    if not f.exists():
+        raise HTTPException(404, "Video expired, tap play again")
+    with open(f, "rb") as fh:
+        fh.seek(n * CHUNK)
+        data = fh.read(CHUNK)
+    import base64
+
+    return {"data": base64.b64encode(data).decode()}
 
 
 if __name__ == "__main__":

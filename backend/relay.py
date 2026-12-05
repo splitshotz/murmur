@@ -15,7 +15,7 @@ LOCAL = "http://127.0.0.1:8817"
 KEY = CONF["password"]
 
 http = httpx.Client(timeout=60)
-local = httpx.Client(timeout=120)
+local = httpx.Client(timeout=300)
 pool = ThreadPoolExecutor(6)
 seen: dict[str, float] = {}
 seen_lock = threading.Lock()
