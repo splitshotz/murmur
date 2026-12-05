@@ -23,6 +23,7 @@ const S = {
 };
 
 const EMOJIS = ["❤️", "😂", "😮", "😢", "😡", "👍"];
+const norm = e => (e || "").replace(/\ufe0f/g, "");
 
 const ICON = {
   back: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
@@ -527,11 +528,12 @@ function threadView(tid) {
   }
 
   function myReaction(m) { return (m.reactions || []).find(r => r.mine)?.e || null; }
+  const sameE = (a, b) => !!a && !!b && norm(a) === norm(b);
 
   async function react(m, emoji) {
     closeMenu();
     const current = myReaction(m);
-    const remove = current === emoji;
+    const remove = sameE(current, emoji);
     const before = m.reactions || [];
     m.reactions = before.filter(r => !r.mine);
     if (!remove) m.reactions.push({ e: emoji, mine: true });
@@ -544,7 +546,7 @@ function threadView(tid) {
   }
 
   function openActions(m) {
-    const row = h("div", { class: "emoji-row" }, ...EMOJIS.map(e => h("button", { class: "emoji" + (myReaction(m) === e ? " on" : ""), onclick: () => react(m, e) }, e)));
+    const row = h("div", { class: "emoji-row" }, ...EMOJIS.map(e => h("button", { class: "emoji" + (sameE(myReaction(m), e) ? " on" : ""), onclick: () => react(m, e) }, e)));
     sheet(row,
       h("button", { onclick: () => { closeMenu(); setReply(m); } }, "Reply"),
       m.text ? h("button", { onclick: () => { closeMenu(); navigator.clipboard?.writeText(m.text).then(() => toast("Copied"), () => {}); } }, "Copy text") : null,
@@ -553,7 +555,7 @@ function threadView(tid) {
 
   function openPicker(m, anchor) {
     closeMenu();
-    const p = h("div", { class: "picker" }, ...EMOJIS.map(e => h("button", { class: "emoji" + (myReaction(m) === e ? " on" : ""), onclick: ev => { ev.stopPropagation(); react(m, e); } }, e)));
+    const p = h("div", { class: "picker" }, ...EMOJIS.map(e => h("button", { class: "emoji" + (sameE(myReaction(m), e) ? " on" : ""), onclick: ev => { ev.stopPropagation(); react(m, e); } }, e)));
     document.body.append(p);
     const r = anchor.getBoundingClientRect();
     const w = p.offsetWidth, hgt = p.offsetHeight;
@@ -623,9 +625,9 @@ function threadView(tid) {
   function reactsFor(m) {
     if (!m.reactions?.length) return null;
     const groups = new Map();
-    for (const r of m.reactions) { const g = groups.get(r.e) || { n: 0, mine: false }; g.n++; g.mine ||= r.mine; groups.set(r.e, g); }
-    return h("div", { class: "reacts" }, ...[...groups].map(([e, g]) =>
-      h("button", { class: "react" + (g.mine ? " mine" : ""), title: g.mine ? "Tap to remove your reaction" : "", onclick: ev => { ev.stopPropagation(); if (g.mine) react(m, e); else react(m, e); } }, e + (g.n > 1 ? " " + g.n : ""))));
+    for (const r of m.reactions) { const k = norm(r.e); const g = groups.get(k) || { n: 0, mine: false, e: r.e }; g.n++; g.mine ||= r.mine; groups.set(k, g); }
+    return h("div", { class: "reacts" }, ...[...groups.values()].map(g =>
+      h("button", { class: "react" + (g.mine ? " mine" : ""), title: g.mine ? "Tap to remove your reaction" : "React with this too", onclick: ev => { ev.stopPropagation(); react(m, g.e); } }, g.e + (g.n > 1 ? " " + g.n : ""))));
   }
 
   function quoteFor(m) {
